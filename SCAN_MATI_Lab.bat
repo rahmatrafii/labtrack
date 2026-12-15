@@ -4,8 +4,9 @@ setlocal
 set "SELF=%~f0"
 powershell.exe -NoProfile -Command "iex ((Get-Content -LiteralPath $env:SELF) -join [Environment]::NewLine)"
 set "HASIL=%errorlevel%"
-if not "%HASIL%"=="0" pause
-if "%HASIL%"=="0" timeout /t 3 >nul 2>&1
+echo.
+echo Klik X untuk menutup jendela ini.
+timeout /t -1 /nobreak >nul
 exit /b %HASIL%
 #>
 # Inventaris lab. Gunakan dengan izin pengelola lab.
