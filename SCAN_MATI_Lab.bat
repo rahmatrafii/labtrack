@@ -31,6 +31,9 @@ if (Test-Path -LiteralPath $konfigurasi -PathType Leaf) {
 }
 Write-Host 'LabTrack - inventaris perangkat' -ForegroundColor Cyan
 $daftarLab = @('Lab Network', 'Lab Basis Data', 'Lab Multimedia')
+if ($server) {
+  Write-Host "Setelah lab dipilih, 10 kolom inventaris akan dikirim otomatis ke $server." -ForegroundColor Yellow
+} else { Write-Host 'Mode CSV lokal. Server belum aktif.' -ForegroundColor Yellow }
 Write-Host 'Pilih laboratorium'
 for ($i = 0; $i -lt $daftarLab.Count; $i++) {
   Write-Host ('  {0}. {1}' -f ($i + 1), $daftarLab[$i])
@@ -48,10 +51,90 @@ while ($true) {
 }
 Write-Host "Lab terpilih: $lab" -ForegroundColor Green
 
-# Kode pada label inventaris dimasukkan oleh petugas.
-$aset = (Read-Host 'Kode aset (Enter untuk batal)').Trim()
-if (!$aset) { exit 0 }
-if ($aset.Length -gt 255) { Write-Host 'Kode aset maksimal 255 karakter.' -ForegroundColor Red; exit 1 }
+function ConvertTo-AssetCode([string]$nilai) {
+  $kode = $nilai.Trim().ToUpperInvariant()
+  if ($kode -cmatch '\A[A-Z0-9_-]{2,32}\z') { return $kode }
+}
+
+function Test-Placeholder([string]$nilai) {
+  $cek = $nilai -replace '[^a-zA-Z0-9]', ''
+  return (!$cek -or $cek -match '^(0+|F+|1234567890?|0123456789|ToBeFilledByOEM|DefaultString|SystemSerialNumber|SerialNumber|OEM|Unknown|None|NA|NotApplicable|NotAvailable|NotSpecified|NotSet|Invalid|AssetTag|NoAssetTag|SystemAssetTag|ChassisAssetTag|NoAssetInformation|NotProvided|Unspecified|NotPresent|Default|Empty)$')
+}
+
+function Read-InternalCode([string]$ditolak) {
+  while ($true) {
+    $nilai = Read-Host 'Masukkan kode internal tetap, misalnya R-JR-01 (Enter untuk batal)'
+    if ([string]::IsNullOrWhiteSpace($nilai)) { exit 0 }
+    $kode = ConvertTo-AssetCode $nilai
+    if ($kode -and $kode -ne $ditolak -and !(Test-Placeholder $kode)) { return $kode }
+    Write-Host 'Gunakan kode unik 2-32 karakter (A-Z, 0-9, - atau _). Hindari kode bawaan dan kode yang sudah ditolak.' -ForegroundColor Yellow
+  }
+}
+
+function Get-InventoryValue([string]$query, [string]$field) {
+  try {
+    $info = Get-CimInstance -Query $query -ErrorAction Stop | Select-Object -First 1
+    return ([string]$info.$field).Trim()
+  } catch { return '' }
+}
+
+# Simpan identitas per profil di PC, bukan di flashdisk yang dipakai bersama.
+$lokal = Join-Path $env:LOCALAPPDATA 'LabTrack'
+$fileAset = Join-Path $lokal 'aset.json'
+$fileResmi = Join-Path $lokal 'kode_resmi.txt'
+try {
+  [void][IO.Directory]::CreateDirectory($lokal)
+  $lama = $null
+  if ([IO.File]::Exists($fileAset)) {
+    $lama = [IO.File]::ReadAllText($fileAset) | ConvertFrom-Json -ErrorAction Stop
+    if (!(ConvertTo-AssetCode $lama.kode_aset)) { throw 'Kode tersimpan tidak valid.' }
+  }
+  if ([IO.File]::Exists($fileResmi)) {
+    $resmi = [IO.File]::ReadAllText($fileResmi).Trim().ToUpperInvariant()
+  } else {
+    $resmi = Get-InventoryValue 'SELECT SMBIOSAssetTag FROM Win32_SystemEnclosure' 'SMBIOSAssetTag'
+    if (Test-Placeholder $resmi) { $resmi = '' }
+    $resmi = ([string]$resmi).ToUpperInvariant()
+  }
+} catch {
+  Write-Host "Periksa file konfigurasi aset di $lokal. Scan dibatalkan agar kode lama tidak berubah." -ForegroundColor Red
+  exit 1
+}
+
+$aset = $null
+if ($lama -and (!$resmi -or $resmi -eq $lama.resmi)) {
+  $aset = ConvertTo-AssetCode $lama.kode_aset
+} elseif ($resmi) {
+  if (!(Test-Placeholder $resmi)) { $aset = ConvertTo-AssetCode $resmi }
+  if (!$aset) { Write-Host 'Kode resmi tidak valid. Periksa label perangkat.' -ForegroundColor Yellow }
+} else {
+  # IdentifyingNumber adalah nomor seri produk sistem SMBIOS, bukan seri disk atau motherboard.
+  $seri = Get-InventoryValue 'SELECT IdentifyingNumber FROM Win32_ComputerSystemProduct' 'IdentifyingNumber'
+  if (!(Test-Placeholder $seri)) { $aset = ConvertTo-AssetCode $seri }
+  if (!$aset) { Write-Host 'Nomor seri sistem kosong, generik, atau tidak valid.' -ForegroundColor Yellow }
+}
+if (!$aset) { $aset = Read-InternalCode '' }
+$bukti = $null
+if ($lama.kode_aset -eq $aset -and $lama.server -eq $server -and $lama.bukti -cmatch '^[0-9a-f]{64}$') {
+  $bukti = $lama.bukti
+}
+
+function Save-Asset([string]$kode, [string]$receipt) {
+  $temp = [IO.Path]::Combine($lokal, [IO.Path]::GetRandomFileName())
+  try {
+    $state = @{ kode_aset = $kode; resmi = $resmi; server = $server; bukti = $receipt }
+    [IO.File]::WriteAllText($temp, ($state | ConvertTo-Json -Compress -ErrorAction Stop))
+    if ([IO.File]::Exists($fileAset)) { [IO.File]::Replace($temp, $fileAset, "$temp.bak") }
+    else { [IO.File]::Move($temp, $fileAset) }
+  } catch {
+    Write-Host "Tidak dapat menyimpan kode aset di $fileAset. $($_.Exception.Message)" -ForegroundColor Red
+    exit 1
+  } finally {
+    if ([IO.File]::Exists("$temp.bak")) { [IO.File]::Delete("$temp.bak") }
+    if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
+  }
+}
+
 
 Write-Host 'Membaca spesifikasi perangkat...'
 $pc = Get-CimInstance -Query 'SELECT Manufacturer, Model, PCSystemType, TotalPhysicalMemory FROM Win32_ComputerSystem'
@@ -99,54 +182,71 @@ $d = [ordered]@{
   os = ("$($windows.Caption) $($windows.Version)").Trim()
 }
 
-Write-Host "Aset $aset | $lab | $jenis | $($d.waktu_scan)"
-Write-Host "$($d.merek) $($d.model) | $($d.cpu) | RAM $($d.ram_gb) GB"
-Write-Host "$($d.disk) | $($d.os)"
-if (!$pc -or !$cpu -or !$windows -or !$disk.Count) {
-  Write-Host 'Sebagian spesifikasi tidak terbaca. Periksa ringkasan di atas.' -ForegroundColor Yellow
+function Show-Inventory($data) {
+  Write-Host 'Ringkasan inventaris' -ForegroundColor Cyan
+  foreach ($kolom in $data.Keys) { Write-Host ('  {0,-16} {1}' -f $kolom, $data[$kolom]) }
 }
 
-
-function Kirim-Hasil($tujuan, $token, $data) {
+function Send-Inventory($data, $receipt) {
   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-  # API lama mewajibkan nama_komputer. Hanya kode aset yang mengisi kolom ini.
-  $laporan = [ordered]@{ nama_komputer = $data.kode_aset }
-  foreach ($kolom in $data.Keys) {
-    if ($kolom -ne 'kode_aset') { $laporan[$kolom] = $data[$kolom] }
-  }
-  $json = ConvertTo-Json -InputObject $laporan -Depth 4 -Compress -ErrorAction Stop
-  $body = [Text.Encoding]::UTF8.GetBytes($json)
-  if ($body.Length -gt 4000000) { throw 'Data melebihi batas API 4 MB.' }
+  $headers = @{ Authorization = "Bearer $($config.token)" }
+  # Bukti pendaftaran dari server hanya dipakai sebagai kredensial untuk scan ulang.
+  if ($receipt) { $headers['X-Asset-Receipt'] = $receipt }
+  $json = ConvertTo-Json -InputObject $data -Compress -ErrorAction Stop
   $opsi = @{
-    Uri = $tujuan
+    Uri = $server
     Method = 'Post'
-    Headers = @{ Authorization = "Bearer $token" }
+    Headers = $headers
     ContentType = 'application/json; charset=utf-8'
-    Body = $body
+    Body = [Text.Encoding]::UTF8.GetBytes($json)
     TimeoutSec = 30
     MaximumRedirection = 0
     ErrorAction = 'Stop'
   }
-  $jawaban = Invoke-RestMethod @opsi
-  if ($jawaban.ok -isnot [bool] -or !$jawaban.ok -or $jawaban.id -notmatch '^[0-9a-f-]{36}$') {
-    throw 'Server tidak mengonfirmasi penyimpanan.'
+  try { $jawaban = Invoke-RestMethod @opsi }
+  catch {
+    if ([int]$_.Exception.Response.StatusCode -eq 409) { return $null }
+    throw
   }
-  return $jawaban.id
+  if ($jawaban.ok -isnot [bool] -or !$jawaban.ok -or $jawaban.id -notmatch '^[0-9a-f-]{36}$' -or
+      $jawaban.receipt -cnotmatch '^[0-9a-f]{64}$') { throw 'Server tidak mengonfirmasi penyimpanan.' }
+  return $jawaban
 }
 
-if ($server) {
-  Write-Host "Tujuan unggah $server" -ForegroundColor Cyan
-  $pilihan = Read-Host 'Ketik KIRIM untuk mengunggah atau tekan Enter untuk CSV lokal'
-  if ($pilihan -eq 'KIRIM') {
-    try {
-      $id = Kirim-Hasil $server $config.token $d
-      Write-Host "Tersimpan di server. ID $id" -ForegroundColor Green
-      exit 0
-    } catch {
-      Write-Host "Unggah belum terkonfirmasi. $($_.Exception.Message)" -ForegroundColor Yellow
-    }
+while ($true) {
+  $d.kode_aset = $aset
+  Show-Inventory $d
+  if (!$pc -or !$cpu -or !$windows -or !$disk.Count) {
+    Write-Host 'Sebagian spesifikasi tidak terbaca.' -ForegroundColor Yellow
   }
+  if (!$server) {
+    if (!$lama -or $lama.kode_aset -ne $aset) { Save-Asset $aset '' }
+    break
+  }
+  Write-Host "Mengirim otomatis ke $server ..." -ForegroundColor Cyan
+  try {
+    # Server versi lama belum membedakan dua unit dengan nomor seri yang sama.
+    $status = Invoke-RestMethod -Uri $server -Method Get -TimeoutSec 10 -MaximumRedirection 0 -ErrorAction Stop
+    if ($status.assetGuard -ne $true) { throw 'Server belum mendukung pemeriksaan kode ganda.' }
+    $hasil = Send-Inventory $d $bukti
+  } catch {
+    Write-Host "Unggah belum terkonfirmasi. $($_.Exception.Message)" -ForegroundColor Yellow
+    if (!$lama -or $lama.kode_aset -ne $aset) { Save-Asset $aset '' }
+    break
+  }
+  if ($hasil) {
+    Save-Asset $aset $hasil.receipt
+    Write-Host "Tersimpan di server. ID $($hasil.id)" -ForegroundColor Green
+    exit 0
+  }
+
+  Write-Host "Kode $aset sudah terdaftar pada unit lain atau bukti pendaftaran tidak cocok." -ForegroundColor Yellow
+  Write-Host 'Periksa label aset. Jika ini PC yang sama, batalkan dan pulihkan bukti pendaftarannya.'
+  $aset = Read-InternalCode $aset
+  $bukti = $null
 }
+
+Write-Host 'Mode CSV lokal. Tidak ada konfirmasi penyimpanan dari server.' -ForegroundColor Yellow
 
 $nmFile = $aset -replace '[^A-Za-z0-9_-]', '_'
 try {
