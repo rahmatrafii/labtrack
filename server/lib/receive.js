@@ -1,21 +1,32 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto'
 
 const maxBytes = 4_000_000
+const labs = new Set(['Lab Network', 'Lab Basis Data', 'Lab Multimedia'])
 
 function reply(status, body, headers = {}) {
   return Response.json(body, { status, headers: { 'Cache-Control': 'no-store', ...headers } })
 }
 
-function validScan(data) {
-  if (!data || typeof data !== 'object' || Array.isArray(data)) return false
-  if (typeof data.nama_komputer !== 'string' || !data.nama_komputer.trim() ||
-      data.nama_komputer.length > 255) return false
-  if (typeof data.lab !== 'string' || data.lab.length > 255) return false
-  if (typeof data.waktu_scan !== 'string' || !Number.isFinite(Date.parse(data.waktu_scan))) return false
-  return Object.entries(data).every(([key, value]) =>
-    /^[a-z][a-z0-9_]{0,63}$/.test(key) && key !== 'token' &&
-    (value === null || typeof value === 'string' || typeof value === 'boolean' || Number.isFinite(value))
-  )
+function inventory(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input) || 'token' in input) return null
+  // BAT mengirim kode pada label aset melalui nama_komputer, CSV memakai kode_aset.
+  const { kode_aset, nama_komputer, lab, jenis_perangkat, waktu_scan, merek, model, cpu, ram_gb, disk, os } = input
+  if (kode_aset !== undefined && nama_komputer !== undefined && kode_aset !== nama_komputer) return null
+  const asset = kode_aset ?? nama_komputer
+  if (typeof asset !== 'string' || !asset.trim() || asset.length > 255 || !labs.has(lab)) return null
+  if (typeof jenis_perangkat !== 'string' || !jenis_perangkat.trim()) return null
+  if (typeof waktu_scan !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?(?:Z|[+-]\d{2}:\d{2})$/.test(waktu_scan) ||
+      !Number.isFinite(Date.parse(waktu_scan))) return null
+  if (ram_gb !== null && (!Number.isSafeInteger(ram_gb) || ram_gb < 0)) return null
+  if (![asset, jenis_perangkat, merek, model, cpu, disk, os].every(
+    value => typeof value === 'string' && !value.includes('\0')
+  )) return null
+
+  // Pilih kolom secara eksplisit agar data tambahan tidak masuk penyimpanan.
+  return {
+    kode_aset: asset.trim(), lab, jenis_perangkat: jenis_perangkat.trim(), waktu_scan,
+    merek, model, cpu, ram_gb, disk, os
+  }
 }
 
 export async function receiveScan(request, token, store) {
@@ -37,11 +48,11 @@ export async function receiveScan(request, token, store) {
   try {
     const bytes = await request.arrayBuffer()
     if (bytes.byteLength > maxBytes) return reply(413, { ok: false })
-    data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
+    data = inventory(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)))
   } catch {
     return reply(400, { ok: false, error: 'invalid_json' })
   }
-  if (!validScan(data)) return reply(422, { ok: false, error: 'invalid_scan' })
+  if (!data) return reply(422, { ok: false, error: 'invalid_scan' })
 
   const id = randomUUID()
   const receivedAt = new Date().toISOString()

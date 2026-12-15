@@ -7,9 +7,12 @@ import { storeScan } from '../lib/storage.js'
 const token = 'a'.repeat(64)
 const url = 'https://example.invalid/api/scan'
 const sample = {
-  nama_komputer: 'PC-01', lab: 'Lab A', waktu_scan: '2026-12-15T08:30:00.1234567+07:00',
-  ram_gb: 8, srum_harian_app: 'baris 1\nbaris 2', disk_suhu_c: null
+  kode_aset: 'BD-001', lab: 'Lab Basis Data', jenis_perangkat: 'Desktop',
+  waktu_scan: '2026-12-15T08:30:00.1234567+07:00', merek: 'ASUS', model: 'ExpertCenter',
+  cpu: 'Intel Core i5', ram_gb: 16, disk: 'SSD NVMe 512 GB; HDD 1000 GB', os: 'Windows 11 Pro 10.0.26100'
 }
+const { kode_aset, ...specs } = sample
+const bat = { nama_komputer: kode_aset, ...specs }
 function post(data, key = token, type = 'application/json; charset=utf-8') {
   return new Request(url, {
     method: 'POST',
@@ -22,6 +25,25 @@ test('GET hanya menampilkan informasi layanan', async () => {
   const response = await api.fetch(new Request(url))
   assert.equal(response.status, 200)
   assert.deepEqual(await response.json(), { service: 'Lab Scan API', endpoint: 'POST /api/scan' })
+})
+
+test('format BAT diterima di ketiga lab dan hanya sepuluh kolom inventaris disimpan', async () => {
+  for (const lab of ['Lab Network', 'Lab Basis Data', 'Lab Multimedia']) {
+    let report
+    const request = post({ ...bat, lab, mac: 'abaikan', srum_harian_app: 'abaikan' })
+    const response = await receiveScan(request, token, scan => { report = scan })
+    assert.equal(response.status, 201)
+    assert.deepEqual(await response.json(), { ok: true, id: report.id })
+    assert.deepEqual(report.data, { ...sample, lab })
+  }
+})
+
+test('laporan tetap diterima ketika beberapa spesifikasi Windows tidak terbaca', async () => {
+  const partial = { ...sample, ram_gb: null, merek: '', model: '', cpu: '', os: '', disk: 'Tidak terdeteksi' }
+  let stored
+  const res = await receiveScan(post(partial), token, scan => { stored = scan.data })
+  assert.equal(res.status, 201)
+  assert.deepEqual(stored, partial)
 })
 
 test('deployment lama tanpa variabel Supabase tetap menyimpan Blob privat', async () => {
@@ -55,7 +77,7 @@ test('Supabase menerima hasil dan mengonfirmasi ID yang sama', async () => {
   assert.equal(call.options.method, 'POST')
   assert.equal(call.options.redirect, 'error')
   assert.equal(call.options.headers.apikey, env.SUPABASE_SECRET_KEY)
-  assert.deepEqual(call.body, { p_id: (await res.json()).id, p_data: sample })
+  assert.deepEqual(call.body, { p_id: (await res.json()).id, p_data: bat })
 })
 
 test('konfigurasi salah atau respons Supabase gagal tidak dialihkan ke Blob', async () => {
@@ -89,6 +111,13 @@ test('permintaan tidak sah atau rusak tidak disimpan', async () => {
     [post('{'), token, 400],
     [post({}), token, 422],
     [post({ ...sample, token }), token, 422],
+    [post({ ...sample, kode_aset: '  ' }), token, 422],
+    [post({ ...sample, nama_komputer: 'berbeda' }), token, 422],
+    [post({ ...bat, lab: 'Lab Lain' }), token, 422],
+    [post({ ...bat, jenis_perangkat: '' }), token, 422],
+    [post({ ...bat, waktu_scan: 'kemarin' }), token, 422],
+    [post({ ...bat, ram_gb: -1 }), token, 422],
+    [post({ ...bat, disk: { nama: 'SSD' } }), token, 422],
     [post('x'.repeat(4_000_001)), token, 413]
   ]) {
     assert.equal((await receiveScan(req, key, store)).status, status)

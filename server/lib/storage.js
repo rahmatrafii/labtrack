@@ -14,12 +14,14 @@ export async function storeScan(scan, env = process.env, send = fetch, saveBlob 
     throw new Error('Konfigurasi Supabase belum lengkap')
   }
   const endpoint = new URL('/rest/v1/rpc/record_lab_scan', url)
+  // Pertahankan format RPC agar proyek yang masih memakai SQL lama tetap menerima scan.
+  const { kode_aset, ...specs } = scan.data
   const result = await send(endpoint, {
     method: 'POST',
     redirect: 'error',
     signal: AbortSignal.timeout(15000),
     headers: { apikey: key, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ p_id: scan.id, p_data: scan.data })
+    body: JSON.stringify({ p_id: scan.id, p_data: { nama_komputer: kode_aset, ...specs } })
   })
   if (!result.ok || (await result.json()) !== scan.id) {
     throw new Error('Penyimpanan di Supabase belum terkonfirmasi')
