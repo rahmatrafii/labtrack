@@ -1,0 +1,6 @@
+*.bat
+*.csv
+*.log
+scan.config.json
+scan.config.example.json
+.env*
