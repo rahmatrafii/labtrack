@@ -61,14 +61,11 @@ function Test-Placeholder([string]$nilai) {
   return (!$cek -or $cek -match '^(0+|F+|1234567890?|0123456789|ToBeFilledByOEM|DefaultString|SystemSerialNumber|SerialNumber|OEM|Unknown|None|NA|NotApplicable|NotAvailable|NotSpecified|NotSet|Invalid|AssetTag|NoAssetTag|SystemAssetTag|ChassisAssetTag|NoAssetInformation|NotProvided|Unspecified|NotPresent|Default|Empty)$')
 }
 
-function Read-InternalCode([string]$ditolak) {
-  while ($true) {
-    $nilai = Read-Host 'Masukkan kode internal tetap, misalnya R-JR-01 (Enter untuk batal)'
-    if ([string]::IsNullOrWhiteSpace($nilai)) { exit 0 }
-    $kode = ConvertTo-AssetCode $nilai
-    if ($kode -and $kode -ne $ditolak -and !(Test-Placeholder $kode)) { return $kode }
-    Write-Host 'Gunakan kode unik 2-32 karakter (A-Z, 0-9, - atau _). Hindari kode bawaan dan kode yang sudah ditolak.' -ForegroundColor Yellow
-  }
+function New-InternalCode {
+  $bytes = New-Object byte[] 6
+  $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+  try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+  return (ConvertTo-AssetCode ('R-' + [BitConverter]::ToString($bytes).Replace('-', '')))
 }
 
 function Get-InventoryValue([string]$query, [string]$field) {
@@ -78,63 +75,124 @@ function Get-InventoryValue([string]$query, [string]$field) {
   } catch { return '' }
 }
 
-# Simpan identitas per profil di PC, bukan di flashdisk yang dipakai bersama.
+function Get-NewAsset {
+  # Prioritas untuk unit baru: kode resmi lokal, tag SMBIOS, lalu nomor seri sistem.
+  if ([IO.File]::Exists($fileResmi)) {
+    $nilai = [IO.File]::ReadAllText($fileResmi)
+    if (![string]::IsNullOrWhiteSpace($nilai)) {
+      $kode = ConvertTo-AssetCode $nilai
+      if (!$kode) { throw "Kode resmi tidak valid. Periksa $fileResmi." }
+      return @{ kode_aset = $kode; asal = 'resmi' }
+    }
+  }
+  $tag = Get-InventoryValue 'SELECT SMBIOSAssetTag FROM Win32_SystemEnclosure' 'SMBIOSAssetTag'
+  $kode = ConvertTo-AssetCode $tag
+  if ($kode -and !(Test-Placeholder $tag)) { return @{ kode_aset = $kode; asal = 'resmi' } }
+
+  $seri = Get-InventoryValue 'SELECT IdentifyingNumber FROM Win32_ComputerSystemProduct' 'IdentifyingNumber'
+  $kode = ConvertTo-AssetCode $seri
+  if ($kode -and !(Test-Placeholder $seri)) { return @{ kode_aset = $kode; asal = 'seri' } }
+  return @{ kode_aset = (New-InternalCode); asal = 'acak' }
+}
+
+# Tulis ke file sementara pada volume yang sama, lalu ganti secara atomik.
+function Save-AssetFile($path, $state, [bool]$replace) {
+  $tmp = [IO.Path]::Combine($lokal, [IO.Path]::GetRandomFileName())
+  try {
+    $json = ConvertTo-Json -InputObject $state -Compress -ErrorAction Stop
+    [IO.File]::WriteAllText($tmp, $json)
+    if ($replace) { [IO.File]::Replace($tmp, $path, "$tmp.bak") }
+    else { [IO.File]::Move($tmp, $path) }
+    if ([IO.File]::ReadAllText($path) -cne $json) { throw 'Isi file tidak sesuai.' }
+  } catch {
+    throw "Gagal menyimpan kode aset di $path. $($_.Exception.Message)"
+  } finally {
+    foreach ($sisa in @($tmp, "$tmp.bak")) {
+      if ([IO.File]::Exists($sisa)) { [IO.File]::Delete($sisa) }
+    }
+  }
+}
+
+# Tanpa bukti, server tidak dapat membedakan pemulihan dari unit lain.
+# DPAPI mengikat cadangan ke pengguna Windows, alamat server dan kode label.
+function Save-RecoveryProof([string]$kode, [string]$receipt) {
+  Add-Type -AssemblyName System.Security -ErrorAction Stop
+  $entropy = [Text.Encoding]::UTF8.GetBytes("$server|$kode")
+  $bytes = [Text.Encoding]::ASCII.GetBytes($receipt)
+  $cipher = [Security.Cryptography.ProtectedData]::Protect($bytes, $entropy, 'CurrentUser')
+  Save-AssetFile $fileBukti @{ bukti = [Convert]::ToBase64String($cipher) } ([IO.File]::Exists($fileBukti))
+}
+
+function Read-RecoveryProof([string]$kode) {
+  Add-Type -AssemblyName System.Security -ErrorAction Stop
+  $backup = [IO.File]::ReadAllText($fileBukti) | ConvertFrom-Json -ErrorAction Stop
+  $entropy = [Text.Encoding]::UTF8.GetBytes("$server|$kode")
+  $cipher = [Convert]::FromBase64String($backup.bukti)
+  $bytes = [Security.Cryptography.ProtectedData]::Unprotect($cipher, $entropy, 'CurrentUser')
+  $receipt = [Text.Encoding]::ASCII.GetString($bytes)
+  if ($receipt -cnotmatch '\A[0-9a-f]{64}\z') { throw 'Bukti tidak valid.' }
+  return $receipt
+}
+
+# Lokasi tetap di profil Windows pada PC ini, terpisah dari media pembawa BAT.
 $lokal = Join-Path $env:LOCALAPPDATA 'LabTrack'
 $fileAset = Join-Path $lokal 'aset.json'
+$fileCalon = Join-Path $lokal 'aset.pending.json'
+$fileBukti = Join-Path $lokal 'bukti.pemulihan.json'
 $fileResmi = Join-Path $lokal 'kode_resmi.txt'
+$bukti = $null
+$baru = $false
+$perluSimpan = $false
+$asal = 'tersimpan'
 try {
   [void][IO.Directory]::CreateDirectory($lokal)
-  $lama = $null
-  if ([IO.File]::Exists($fileAset)) {
-    $lama = [IO.File]::ReadAllText($fileAset) | ConvertFrom-Json -ErrorAction Stop
-    if (!(ConvertTo-AssetCode $lama.kode_aset)) { throw 'Kode tersimpan tidak valid.' }
+  if ([IO.Directory]::Exists($fileAset) -or [IO.Directory]::Exists($fileCalon)) {
+    throw 'Lokasi file kode aset tidak dapat ditulisi.'
   }
-  if ([IO.File]::Exists($fileResmi)) {
-    $resmi = [IO.File]::ReadAllText($fileResmi).Trim().ToUpperInvariant()
+  if ([IO.File]::Exists($fileAset) -or [IO.File]::Exists($fileCalon)) {
+    $baru = ![IO.File]::Exists($fileAset)
+    $path = if ($baru) { $fileCalon } else { $fileAset }
+    $lama = [IO.File]::ReadAllText($path) | ConvertFrom-Json -ErrorAction Stop
+    if ($lama.kode_aset -isnot [string]) { throw "Format kode tidak valid di $path." }
+    $aset = ConvertTo-AssetCode $lama.kode_aset
+    if (!$aset) { throw "Kode tersimpan tidak valid. Periksa $path." }
+    if ($lama.asal) { $asal = $lama.asal }
+    if ($lama.server -eq $server -and $lama.bukti -cmatch '^[0-9a-f]{64}$') { $bukti = $lama.bukti }
   } else {
-    $resmi = Get-InventoryValue 'SELECT SMBIOSAssetTag FROM Win32_SystemEnclosure' 'SMBIOSAssetTag'
-    if (Test-Placeholder $resmi) { $resmi = '' }
-    $resmi = ([string]$resmi).ToUpperInvariant()
+    Write-Host 'Kode lokal belum ditemukan. Untuk PC lama, gunakan kode pada label atau daftar inventaris.'
+    while ($true) {
+      $pilih = Read-Host '1 = masukkan kode lama, 2 = unit baru, 0 = batal'
+      if ($null -eq $pilih -or $pilih.Trim() -eq '0') { exit 0 }
+      if ($pilih.Trim() -eq '2') {
+        $calon = Get-NewAsset
+        $aset = $calon.kode_aset
+        $asal = $calon.asal
+        break
+      }
+      if ($pilih.Trim() -eq '1') {
+        do {
+          $nilai = Read-Host 'Kode dari label atau inventaris (Enter untuk batal)'
+          if ([string]::IsNullOrWhiteSpace($nilai)) { exit 0 }
+          $aset = ConvertTo-AssetCode $nilai
+          if (!$aset) { Write-Host 'Gunakan 2-32 karakter A-Z, angka, tanda hubung atau garis bawah.' -ForegroundColor Yellow }
+        } until ($aset)
+        $asal = 'pemulihan'
+        break
+      }
+      Write-Host 'Pilih 1, 2, atau 0.' -ForegroundColor Yellow
+    }
+    $baru = $true
+    $perluSimpan = $true
+  }
+  if (!$aset) { throw 'Kode aset tidak tersedia.' }
+  if (($asal -eq 'pemulihan' -or !$baru) -and !$bukti -and $server -and [IO.File]::Exists($fileBukti)) {
+    try { $bukti = Read-RecoveryProof $aset }
+    catch { throw 'Kode lama tidak cocok dengan cadangan bukti. Periksa label, profil Windows dan server.' }
   }
 } catch {
-  Write-Host "Periksa file konfigurasi aset di $lokal. Scan dibatalkan agar kode lama tidak berubah." -ForegroundColor Red
+  Write-Host "Scan dihentikan sebelum pengiriman. $($_.Exception.Message)" -ForegroundColor Red
   exit 1
 }
-
-$aset = $null
-if ($lama -and (!$resmi -or $resmi -eq $lama.resmi)) {
-  $aset = ConvertTo-AssetCode $lama.kode_aset
-} elseif ($resmi) {
-  if (!(Test-Placeholder $resmi)) { $aset = ConvertTo-AssetCode $resmi }
-  if (!$aset) { Write-Host 'Kode resmi tidak valid. Periksa label perangkat.' -ForegroundColor Yellow }
-} else {
-  # IdentifyingNumber adalah nomor seri produk sistem SMBIOS, bukan seri disk atau motherboard.
-  $seri = Get-InventoryValue 'SELECT IdentifyingNumber FROM Win32_ComputerSystemProduct' 'IdentifyingNumber'
-  if (!(Test-Placeholder $seri)) { $aset = ConvertTo-AssetCode $seri }
-  if (!$aset) { Write-Host 'Nomor seri sistem kosong, generik, atau tidak valid.' -ForegroundColor Yellow }
-}
-if (!$aset) { $aset = Read-InternalCode '' }
-$bukti = $null
-if ($lama.kode_aset -eq $aset -and $lama.server -eq $server -and $lama.bukti -cmatch '^[0-9a-f]{64}$') {
-  $bukti = $lama.bukti
-}
-
-function Save-Asset([string]$kode, [string]$receipt) {
-  $temp = [IO.Path]::Combine($lokal, [IO.Path]::GetRandomFileName())
-  try {
-    $state = @{ kode_aset = $kode; resmi = $resmi; server = $server; bukti = $receipt }
-    [IO.File]::WriteAllText($temp, ($state | ConvertTo-Json -Compress -ErrorAction Stop))
-    if ([IO.File]::Exists($fileAset)) { [IO.File]::Replace($temp, $fileAset, "$temp.bak") }
-    else { [IO.File]::Move($temp, $fileAset) }
-  } catch {
-    Write-Host "Tidak dapat menyimpan kode aset di $fileAset. $($_.Exception.Message)" -ForegroundColor Red
-    exit 1
-  } finally {
-    if ([IO.File]::Exists("$temp.bak")) { [IO.File]::Delete("$temp.bak") }
-    if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
-  }
-}
-
 
 Write-Host 'Membaca spesifikasi perangkat...'
 $pc = Get-CimInstance -Query 'SELECT Manufacturer, Model, PCSystemType, TotalPhysicalMemory FROM Win32_ComputerSystem'
@@ -213,16 +271,25 @@ function Send-Inventory($data, $receipt) {
   return $jawaban
 }
 
+$percobaanAcak = 0
 while ($true) {
+  # POST adalah satu-satunya pemeriksaan kode pada API ini. Simpan calon kode
+  # sebelum POST agar kegagalan koneksi tidak mengubah kode pada scan berikutnya.
+  if ($perluSimpan) {
+    try {
+      $state = @{ kode_aset = $aset; asal = $asal; server = $server; bukti = $bukti }
+      Save-AssetFile $fileCalon $state ($percobaanAcak -gt 0)
+    } catch {
+      Write-Host "Pengiriman dihentikan. $($_.Exception.Message)" -ForegroundColor Red
+      exit 1
+    }
+  }
   $d.kode_aset = $aset
   Show-Inventory $d
   if (!$pc -or !$cpu -or !$windows -or !$disk.Count) {
     Write-Host 'Sebagian spesifikasi tidak terbaca.' -ForegroundColor Yellow
   }
-  if (!$server) {
-    if (!$lama -or $lama.kode_aset -ne $aset) { Save-Asset $aset '' }
-    break
-  }
+  if (!$server) { break }
   Write-Host "Mengirim otomatis ke $server ..." -ForegroundColor Cyan
   try {
     # Server versi lama belum membedakan dua unit dengan nomor seri yang sama.
@@ -231,19 +298,48 @@ while ($true) {
     $hasil = Send-Inventory $d $bukti
   } catch {
     Write-Host "Unggah belum terkonfirmasi. $($_.Exception.Message)" -ForegroundColor Yellow
-    if (!$lama -or $lama.kode_aset -ne $aset) { Save-Asset $aset '' }
     break
   }
   if ($hasil) {
-    Save-Asset $aset $hasil.receipt
+    try {
+      $state = @{ kode_aset = $aset; asal = $asal; server = $server; bukti = $hasil.receipt }
+      if ($baru) {
+        Save-AssetFile $fileCalon $state $true
+        [IO.File]::Move($fileCalon, $fileAset)
+      } elseif ($bukti -cne $hasil.receipt -or $lama.kode_aset -cne $aset) {
+        Save-AssetFile $fileAset $state $true
+      }
+    } catch {
+      Write-Host "Laporan $($hasil.id) diterima, tetapi bukti lokal gagal disimpan. Jangan daftar ulang. $($_.Exception.Message)" -ForegroundColor Red
+      exit 1
+    }
+    if ($baru -or ![IO.File]::Exists($fileBukti)) {
+      try { Save-RecoveryProof $aset $hasil.receipt }
+      catch { Write-Host "Cadangan pemulihan gagal dibuat. Jaga file $fileAset." -ForegroundColor Yellow }
+    }
     Write-Host "Tersimpan di server. ID $($hasil.id)" -ForegroundColor Green
     exit 0
   }
 
-  Write-Host "Kode $aset sudah terdaftar pada unit lain atau bukti pendaftaran tidak cocok." -ForegroundColor Yellow
-  Write-Host 'Periksa label aset. Jika ini PC yang sama, batalkan dan pulihkan bukti pendaftarannya.'
-  $aset = Read-InternalCode $aset
-  $bukti = $null
+  # Hanya kandidat seri/acak unit baru yang boleh diganti otomatis saat HTTP 409.
+  if (!$baru -or $bukti -or $asal -notin 'seri','acak') {
+    # Kode label yang ditolak belum menjadi identitas tetap. Izinkan koreksi saat dibuka lagi.
+    if ($baru -and !$bukti -and $asal -in 'resmi','pemulihan') {
+      try { [IO.File]::Delete($fileCalon) }
+      catch { Write-Host "Periksa kode sementara di $fileCalon." -ForegroundColor Yellow }
+    }
+    Write-Host "Kode $aset sudah terdaftar. Pulihkan aset.json beserta bukti asli atau hubungi pengelola. Kode tidak diganti." -ForegroundColor Red
+    exit 1
+  }
+  if ($percobaanAcak -ge 5) {
+    Write-Host 'Kode internal belum diterima. Periksa inventaris sebelum melanjutkan.' -ForegroundColor Red
+    exit 1
+  }
+  $percobaanAcak++
+  Write-Host "Kode $aset bentrok. Membuat kode internal untuk unit baru." -ForegroundColor Yellow
+  $aset = New-InternalCode
+  $asal = 'acak'
+  $perluSimpan = $true
 }
 
 Write-Host 'Mode CSV lokal. Tidak ada konfirmasi penyimpanan dari server.' -ForegroundColor Yellow
